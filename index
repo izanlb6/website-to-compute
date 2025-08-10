@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cámara – Dibujo en el aire v1.1</title>
+  <style>
+    :root{ --bg:#0b0d11; --panel:#12161c; --ink:#e8eaed; --muted:#9aa0a6; --brand:#6ea8fe; --danger:#ff6b6b; --ok:#34d399;}
+    *{box-sizing:border-box} html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,Inter,Arial}
+    .app{display:grid;grid-template-rows:auto 1fr auto;height:100%}
+    header{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;padding:.75rem 1rem;border-bottom:1px solid #20252d;background:#0f1319;position:sticky;top:0;z-index:10}
+    .title{font-weight:700;margin-right:auto}
+    .control{display:flex;align-items:center;gap:.5rem;background:#12161c;padding:.5rem .75rem;border:1px solid #20252d;border-radius:.6rem}
+    .control input[type="color"]{width:2rem;height:2rem;border:none;background:transparent}
+    .control input[type="range"]{width:130px}
+    .chip{border:1px solid #283041;background:#141922;color:#e9eef7;padding:.5rem .75rem;border-radius:.6rem;cursor:pointer;user-select:none}
+    .chip[aria-pressed="true"]{background:var(--brand);border-color:#7fb1ff;color:#05112b}
+    .wrap{position:relative;display:grid;place-items:center;height:100%}
+    .stage{position:relative;width:min(92vw,1200px);aspect-ratio:16/9;background:#0e1117;border:1px solid #20252d;border-radius:.8rem;overflow:hidden}
+    video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);opacity:.4}
+    canvas{position:absolute;inset:0}
+    .hud{position:absolute;left:.75rem;bottom:.75rem;display:flex;gap:.6rem;align-items:center;font-size:.9rem;color:var(--muted)}
+    .dot{width:10px;height:10px;border-radius:50%;background:#f87171;box-shadow:0 0 10px rgba(0,0,0,.6)}
+    .dot.ok{background:var(--ok)}
+    .dot.draw{outline:2px solid var(--ok); box-shadow:0 0 12px rgba(52,211,153,.7)}
+    .cursor{position:absolute;width:18px;height:18px;border-radius:50%;border:2px solid rgba(255,255,255,.9);transform:translate(-9px,-9px);pointer-events:none;mix-blend-mode:screen}
+    .hidden{display:none}
+    footer{padding:.6rem 1rem;border-top:1px solid #20252d;color:var(--muted);display:flex;justify-content:space-between}
+    .kbd{font:600 .9rem ui-monospace; background:#161b22;border:1px solid #2a3039;border-radius:.4rem;padding:.1rem .35rem;color:#c9d1d9}
+    .badge{padding:.15rem .45rem;border-radius:.4rem;border:1px solid #2a3039}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="title">🖐️ Dibujo en el aire — v1.1</div>
+
+      <div class="control" title="Color del trazo">
+        <label>Color</label><input id="color" type="color" value="#00e5ff" />
+      </div>
+      <div class="control" title="Grosor del trazo">
+        <label>Grosor</label><input id="size" type="range" min="1" max="30" step="1" value="6" />
+        <span id="sizeLabel">6px</span>
+      </div>
+      <div class="control" title="Suavizado">
+        <label>Smooth</label><input id="smooth" type="range" min="0" max="0.9" step="0.05" value="0.35" />
+        <span id="smoothLabel">0.35</span>
+      </div>
+      <div class="control" title="Sensibilidad del gesto pinch">
+        <label>Pinch</label>
+        <input id="pinch" type="range" min="0.02" max="0.12" step="0.005" value="0.05" />
+        <span id="pinchLabel">0.05</span>
+      </div>
+
+      <button id="force" class="chip" aria-pressed="false" title="Forzar dibujo siempre">Forzar dibujo</button>
+      <button id="eraser" class="chip" aria-pressed="false" title="Borrador">Borrador</button>
+      <button id="debugToggle" class="chip" aria-pressed="false" title="Mostrar landmarks">Mostrar debug</button>
+      <button id="clear" class="chip" title="Limpiar lienzo">Limpiar</button>
+      <button id="save" class="chip" title="Guardar PNG">Guardar</button>
+    </header>
+
+    <main class="wrap">
+      <div class="stage" id="stage">
+        <video id="video" autoplay playsinline></video>
+        <canvas id="paint"></canvas>
+        <canvas id="debug" class="hidden"></canvas>
+        <div id="cursor" class="cursor"></div>
+        <div class="hud">
+          <span id="statusDot" class="dot" title="Estado"></span>
+          <span id="hudText">Inicializando…</span>
+          <span id="drawBadge" class="badge">Dibujando: NO</span>
+          <span id="pinchInfo" class="badge">pinch: —</span>
+        </div>
+      </div>
+    </main>
+
+    <footer>
+      <div>Gesto: junta <strong>pulgar+índice</strong> para dibujar · <span class="kbd">B</span> borrador · <span class="kbd">C</span> limpiar · <span class="kbd">S</span> guardar</div>
+      <div>Si no pinta, sube la sensibilidad o activa <strong>Forzar dibujo</strong>.</div>
+    </footer>
+  </div>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.5/vision_bundle.mjs";
+
+    const el = (id) => document.getElementById(id);
+    const video = el('video'), paint = el('paint'), debug = el('debug'), stage = el('stage'), cursor = el('cursor');
+    const statusDot = el('statusDot'), hudText = el('hudText'), drawBadge = el('drawBadge'), pinchInfo = el('pinchInfo');
+    const colorEl = el('color'), sizeEl = el('size'), sizeLabel = el('sizeLabel');
+    const smoothEl = el('smooth'), smoothLabel = el('smoothLabel');
+    const pinchEl = el('pinch'), pinchLabel = el('pinchLabel');
+    const eraserBtn = el('eraser'), clearBtn = el('clear'), saveBtn = el('save'), forceBtn = el('force'), debugBtn = el('debugToggle');
+
+    let ctx, dbg, landmarker;
+    let drawing = false, isEraser = false, forceDraw = false;
+    let last = null, ema = {x:null, y:null};
+    let alpha = parseFloat(smoothEl.value);
+    let lineWidth = parseInt(sizeEl.value,10);
+    let strokeStyle = colorEl.value;
+    let pinchFactor = parseFloat(pinchEl.value); // 0.02..0.12 relativo a tamaño del lienzo
+
+    function fitCanvases(){
+      const r = stage.getBoundingClientRect();
+      [paint, debug].forEach(c=>{ c.width = Math.floor(r.width); c.height = Math.floor(r.height); });
+      if(!ctx){ ctx = paint.getContext('2d'); ctx.lineCap='round'; ctx.lineJoin='round'; }
+      if(!dbg){ dbg = debug.getContext('2d'); }
+    }
+    window.addEventListener('resize', fitCanvases);
+
+    const lerp = (a,b,t)=>a+(b-a)*t;
+    function emaPoint(nx, ny){
+      if(ema.x===null){ ema.x=nx; ema.y=ny; return {x:nx,y:ny}; }
+      ema.x = lerp(ema.x, nx, 1 - alpha);
+      ema.y = lerp(ema.y, ny, 1 - alpha);
+      return {x:ema.x, y:ema.y};
+    }
+    const dist = (a,b)=> Math.hypot(a.x-b.x, a.y-b.y);
+
+    // UI bindings
+    sizeLabel.textContent = `${lineWidth}px`; smoothLabel.textContent = alpha.toFixed(2); pinchLabel.textContent = pinchFactor.toFixed(3);
+    colorEl.oninput = e => strokeStyle = e.target.value;
+    sizeEl.oninput  = e => { lineWidth = +e.target.value; sizeLabel.textContent = `${lineWidth}px`; };
+    smoothEl.oninput= e => { alpha = +e.target.value; smoothLabel.textContent = alpha.toFixed(2); };
+    pinchEl.oninput = e => { pinchFactor = +e.target.value; pinchLabel.textContent = pinchFactor.toFixed(3); };
+
+    eraserBtn.onclick = ()=>{ isEraser = !isEraser; eraserBtn.setAttribute('aria-pressed', isEraser); eraserBtn.textContent = isEraser?'Borrador (ON)':'Borrador'; };
+    forceBtn.onclick  = ()=>{ forceDraw = !forceDraw; forceBtn.setAttribute('aria-pressed', forceDraw); forceBtn.textContent = forceDraw?'Forzar dibujo (ON)':'Forzar dibujo'; };
+    debugBtn.onclick  = ()=>{ const on = debug.classList.toggle('hidden'); debugBtn.setAttribute('aria-pressed', !on); debugBtn.textContent = !on ? 'Ocultar debug' : 'Mostrar debug'; };
+
+    clearBtn.onclick = ()=> ctx.clearRect(0,0,paint.width, paint.height);
+    saveBtn.onclick  = ()=>{ const a=document.createElement('a'); a.download=`dibujo_${Date.now()}.png`; a.href=paint.toDataURL(); a.click(); };
+    window.addEventListener('keydown', e=>{
+      const k = e.key.toLowerCase();
+      if(k==='b') eraserBtn.click();
+      if(k==='c') clearBtn.click();
+      if(k==='s') saveBtn.click();
+    });
+
+    // Fallback: dibujar con ratón para probar
+    let mouseDown = false;
+    paint.addEventListener('pointerdown', ()=>{ mouseDown=true; });
+    window.addEventListener('pointerup', ()=>{ mouseDown=false; });
+
+    async function setupCamera(){
+      const stream = await navigator.mediaDevices.getUserMedia({ video:{width:{ideal:1280},height:{ideal:720},facingMode:"user"}, audio:false });
+      video.srcObject = stream; await video.play();
+    }
+    async function setupLandmarker(){
+      const filesetResolver = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.5/wasm");
+      landmarker = await HandLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: { modelAssetPath: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.5/wasm/hand_landmarker.task" },
+        runningMode:"VIDEO", numHands:1, minHandDetectionConfidence:0.5, minHandPresenceConfidence:0.5, minTrackingConfidence:0.5
+      });
+    }
+
+    let lastVideoTime = -1;
+    function updateDrawBadge(on){ drawBadge.textContent = `Dibujando: ${on?'SÍ':'NO'}`; statusDot.classList.toggle('draw', on); }
+
+    async function renderLoop(){
+      if(!video.videoWidth){ requestAnimationFrame(renderLoop); return; }
+      fitCanvases();
+
+      const t = video.currentTime;
+      if(lastVideoTime !== t){
+        lastVideoTime = t;
+        const res = await landmarker.detectForVideo(video, t);
+        dbg.clearRect(0,0,debug.width, debug.height);
+
+        if(res.landmarks && res.landmarks[0]){
+          statusDot.classList.add('ok');
+          hudText.textContent = 'Mano detectada · pellizca para dibujar';
+          const lm = res.landmarks[0];
+          const tip = lm[8], thumb = lm[4];
+
+          // coords a canvas (video espejado)
+          const x = (1 - tip.x) * paint.width;
+          const y = tip.y * paint.height;
+          cursor.style.left = `${x}px`; cursor.style.top = `${y}px`;
+          const p = emaPoint(x,y);
+
+          const thumbP = { x:(1 - thumb.x) * paint.width, y: thumb.y * paint.height };
+          const pinchDist = dist(p, thumbP);
+          const pinchThreshold = Math.min(paint.width, paint.height) * pinchFactor;
+
+          const wasDrawing = drawing;
+          drawing = forceDraw || (pinchDist < pinchThreshold) || mouseDown; // incluye forzado y ratón
+          pinchInfo.textContent = `pinch: ${pinchDist.toFixed(1)} / thr ${pinchThreshold.toFixed(1)}`;
+          if(wasDrawing !== drawing) updateDrawBadge(drawing);
+
+          // pintar línea
+          if(drawing && last){
+            ctx.strokeStyle = isEraser ? '#00000000' : strokeStyle;
+            ctx.lineWidth = lineWidth;
+            ctx.globalCompositeOperation = isEraser ? 'destination-out' : 'source-over';
+            ctx.beginPath(); ctx.moveTo(last.x,last.y); ctx.lineTo(p.x,p.y); ctx.stroke();
+          }
+          last = p;
+
+          // debug landmarks
+          if(!debug.classList.contains('hidden')){
+            const utils = new DrawingUtils(dbg);
+            utils.drawLandmarks(lm.map(pt=>({x:(1-pt.x)*debug.width, y:pt.y*debug.height})), {radius:2});
+          }
+        } else {
+          statusDot.classList.remove('ok');
+          hudText.textContent = 'Busca la mano…';
+          last = null; ema.x = ema.y = null; if(drawing){ drawing=false; updateDrawBadge(false); }
+        }
+      }
+      requestAnimationFrame(renderLoop);
+    }
+
+    (async ()=>{
+      try{
+        await setupCamera();
+        await setupLandmarker();
+        hudText.textContent = 'Listo';
+        renderLoop();
+      }catch(err){
+        console.error(err);
+        hudText.textContent = 'Error: revisa permisos de cámara y recarga';
+      }
+    })();
+  </script>
+</body>
+</html>
